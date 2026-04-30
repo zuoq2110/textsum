@@ -8,8 +8,11 @@ from __future__ import annotations
 import os
 import re
 import math
+from datetime import datetime, timezone
 from dataclasses import dataclass
 from functools import lru_cache
+from importlib import metadata
+from io import BytesIO
 
 import httpx
 import torch
@@ -42,6 +45,7 @@ META_PHOBERT_FINANCE = os.environ.get(
 META_QWEN = os.environ.get("META_MODEL_ABSTRACTIVE", "qwen-abstractive-v1")
 META_QWEN_FINANCE = os.environ.get("META_MODEL_ABSTRACTIVE_FINANCE", "qwen-abstractive-finance-v1")
 META_GEMMA3 = os.environ.get("META_MODEL_ABSTRACTIVE_GEMMA3", "gemma3-abstractive-v1")
+META_HYBRID = os.environ.get("META_MODEL_HYBRID", "hybrid-phobert-qwen-finance-v1")
 GOOGLE_API_KEY = (os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY") or "").strip()
 
 MIN_INPUT_CHARS = int(os.environ.get("MIN_INPUT_CHARS", "80"))
@@ -86,6 +90,13 @@ class ChunkRef:
 
 _VECTOR_DIM = 128
 _VECTOR_STORE: dict[str, dict[str, list[tuple[Chunk, list[float]]]]] = {}
+
+
+class FileTextExtractionError(ValueError):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
 
 
 def _extractive_alias_map() -> dict[str, tuple[str, str]]:
@@ -144,6 +155,31 @@ def resolve_abstractive_model(model: str | None) -> tuple[str, str, str]:
         raise KeyError(alias)
     hf_id, ad = m[alias]
     return alias, hf_id, ad
+
+
+def _hybrid_alias_map() -> dict[str, tuple[str, str]]:
+    """
+    Mỗi alias hybrid -> (extractive_alias, abstractive_alias).
+    extractive_alias và abstractive_alias sẽ được resolve tiếp theo map tương ứng.
+    """
+    m: dict[str, tuple[str, str]] = {
+        "hybrid-phobert-qwen-finance-v1": (
+            "phobert-finance-extractive-v1",
+            "qwen-abstractive-finance-v1",
+        ),
+    }
+    m[META_HYBRID] = m["hybrid-phobert-qwen-finance-v1"]
+    return m
+
+
+def resolve_hybrid_model(model: str | None) -> tuple[str, str, str]:
+    """Trả về (alias UI, extractive_alias, abstractive_alias)."""
+    alias = META_HYBRID if model is None or not model.strip() else model.strip()
+    m = _hybrid_alias_map()
+    if alias not in m:
+        raise KeyError(alias)
+    extractive_alias, abstractive_alias = m[alias]
+    return alias, extractive_alias, abstractive_alias
 
 
 def _device() -> torch.device:
@@ -290,6 +326,26 @@ def abstractive_summarize(
     return raw
 
 
+def hybrid_summarize(
+    text: str,
+    length: str,
+    language: str,
+    extractive_alias: str,
+    abstractive_alias: str,
+) -> str:
+    """
+    Hybrid 2-stage:
+    1) PhoBERT extractive lấy ý chính.
+    2) SLM abstractive viết lại thành bản tóm tắt mạch lạc.
+    """
+    _e_alias, e_hf_id, e_backend = resolve_extractive_model(extractive_alias)
+    stage1 = extractive_summarize(text, length, e_hf_id, e_backend).strip()
+    pivot = stage1 if len(stage1) >= 40 else text
+
+    _a_alias, a_hf_id, a_adapter = resolve_abstractive_model(abstractive_alias)
+    return abstractive_summarize(pivot, length, language, a_hf_id, a_adapter).strip()
+
+
 def validate_input_text(text: str) -> tuple[str, str | None]:
     """
     Trả về (text_sạch, mã_lỗi hoặc None).
@@ -301,6 +357,92 @@ def validate_input_text(text: str) -> tuple[str, str | None]:
     if len(t) > MAX_INPUT_CHARS:
         return t, "TEXT_TOO_LONG"
     return t, None
+
+
+def extract_text_from_document(file_bytes: bytes, filename: str, content_type: str = "") -> str:
+    name = (filename or "").strip().lower()
+    mime = (content_type or "").strip().lower()
+    if not file_bytes:
+        raise FileTextExtractionError("EMPTY_FILE", "File rỗng.")
+
+    if name.endswith(".pdf") or mime == "application/pdf":
+        return _extract_text_from_pdf(file_bytes)
+
+    docx_mimes = {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/msword",
+    }
+    if name.endswith(".docx") or mime in docx_mimes:
+        return _extract_text_from_docx(file_bytes)
+
+    txt_mimes = {
+        "text/plain",
+        "application/octet-stream",
+    }
+    if name.endswith(".txt") or mime in txt_mimes:
+        return _extract_text_from_txt(file_bytes)
+
+    raise FileTextExtractionError(
+        "UNSUPPORTED_FILE_TYPE",
+        "Chỉ hỗ trợ file PDF, Word (.docx) hoặc TXT (.txt).",
+    )
+
+
+def _extract_text_from_pdf(file_bytes: bytes) -> str:
+    try:
+        from pypdf import PdfReader
+    except ImportError as e:
+        raise FileTextExtractionError(
+            "MISSING_DEPENDENCY",
+            "Thiếu thư viện pypdf để đọc PDF.",
+        ) from e
+
+    try:
+        reader = PdfReader(BytesIO(file_bytes))
+        pages = [((p.extract_text() or "").strip()) for p in reader.pages]
+        text = "\n".join([p for p in pages if p]).strip()
+    except Exception as e:
+        raise FileTextExtractionError("FILE_PARSE_ERROR", f"Không đọc được nội dung PDF: {e!s}") from e
+    if not text:
+        raise FileTextExtractionError("EMPTY_EXTRACTED_TEXT", "Không trích xuất được nội dung từ PDF.")
+    return text
+
+
+def _extract_text_from_docx(file_bytes: bytes) -> str:
+    try:
+        from docx import Document
+    except ImportError as e:
+        raise FileTextExtractionError(
+            "MISSING_DEPENDENCY",
+            "Thiếu thư viện python-docx để đọc Word.",
+        ) from e
+
+    try:
+        doc = Document(BytesIO(file_bytes))
+        paragraphs = [p.text.strip() for p in doc.paragraphs if p.text and p.text.strip()]
+        text = "\n".join(paragraphs).strip()
+    except Exception as e:
+        raise FileTextExtractionError("FILE_PARSE_ERROR", f"Không đọc được nội dung Word: {e!s}") from e
+    if not text:
+        raise FileTextExtractionError("EMPTY_EXTRACTED_TEXT", "Không trích xuất được nội dung từ Word.")
+    return text
+
+
+def _extract_text_from_txt(file_bytes: bytes) -> str:
+    candidate_encodings = ("utf-8", "utf-8-sig", "cp1258", "latin-1")
+    decoded = ""
+    for enc in candidate_encodings:
+        try:
+            decoded = file_bytes.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if not decoded:
+        raise FileTextExtractionError("FILE_PARSE_ERROR", "Không giải mã được nội dung TXT.")
+    text = decoded.strip()
+    if not text:
+        raise FileTextExtractionError("EMPTY_EXTRACTED_TEXT", "Không trích xuất được nội dung từ TXT.")
+    return text
 
 
 def _norm_text(t: str) -> str:
@@ -632,4 +774,144 @@ class RagQueryService:
     @staticmethod
     def ask(payload: dict[str, object]) -> dict[str, object]:
         return ask_rag(payload)
+
+
+def _package_version(name: str) -> str:
+    try:
+        return metadata.version(name)
+    except Exception:
+        return "unknown"
+
+
+def _now_iso_utc() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def evaluate_metric_versions(selected_metrics: list[str]) -> dict[str, str]:
+    versions: dict[str, str] = {}
+    if "rouge" in selected_metrics:
+        versions["rouge"] = f"rouge-score@{_package_version('rouge-score')}"
+    if "bleu" in selected_metrics:
+        versions["bleu"] = f"sacrebleu@{_package_version('sacrebleu')}"
+    if "bertscore" in selected_metrics:
+        versions["bertscore"] = f"bert-score@{_package_version('bert-score')}"
+    return versions
+
+
+def compute_rouge(reference: str, hypothesis: str) -> dict[str, dict[str, float]]:
+    from rouge_score import rouge_scorer
+
+    scorer = rouge_scorer.RougeScorer(["rouge1", "rouge2", "rougeL"], use_stemmer=False)
+    out = scorer.score(reference, hypothesis)
+    return {
+        "rouge1": {"p": float(out["rouge1"].precision), "r": float(out["rouge1"].recall), "f": float(out["rouge1"].fmeasure)},
+        "rouge2": {"p": float(out["rouge2"].precision), "r": float(out["rouge2"].recall), "f": float(out["rouge2"].fmeasure)},
+        "rougeL": {"p": float(out["rougeL"].precision), "r": float(out["rougeL"].recall), "f": float(out["rougeL"].fmeasure)},
+    }
+
+
+def compute_bleu(reference: str, hypothesis: str) -> float:
+    import sacrebleu
+
+    bleu = sacrebleu.corpus_bleu([hypothesis], [[reference]])
+    return float(bleu.score / 100.0)
+
+
+def compute_bertscore(reference: str, hypothesis: str, language: str) -> dict[str, float]:
+    from bert_score import score as bert_score
+
+    lang = language.strip().lower() or "vi"
+    # Với tiếng Việt, bert-score không có mã "vi" cố định như en/zh,
+    # nên fallback qua multilingual model để tránh lỗi runtime.
+    kwargs: dict[str, object] = {"verbose": False}
+    if lang in {"en", "zh"}:
+        kwargs["lang"] = lang
+    else:
+        kwargs["model_type"] = "xlm-roberta-large"
+    p, r, f1 = bert_score([hypothesis], [reference], **kwargs)
+    return {
+        "p": float(p.mean().item()),
+        "r": float(r.mean().item()),
+        "f": float(f1.mean().item()),
+    }
+
+
+def evaluate_text(reference: str, hypothesis: str, language: str, metrics: list[str]) -> dict[str, object]:
+    selected = metrics or ["rouge", "bleu"]
+    scores: dict[str, object] = {}
+
+    if "rouge" in selected:
+        scores.update(compute_rouge(reference, hypothesis))
+    if "bleu" in selected:
+        scores["bleu"] = compute_bleu(reference, hypothesis)
+    if "bertscore" in selected:
+        scores["bertscore"] = compute_bertscore(reference, hypothesis, language)
+
+    return {
+        "scores": scores,
+        "meta": {
+            "language": language or "vi",
+            "metricVersions": evaluate_metric_versions(selected),
+            "computedAt": _now_iso_utc(),
+        },
+    }
+
+
+def _build_reference_generation_prompt(source: str, target_length: str, language: str) -> str:
+    lang = (language or "vi").strip().lower()
+    if lang == "en":
+        return (
+            "You are a reference-summary generator.\n"
+            "Task: produce one faithful reference summary from the source text.\n"
+            "Rules:\n"
+            "- Language: English\n"
+            f"- Target length: {target_length}\n"
+            "- Do not add new facts not present in source.\n"
+            "- If source is missing details, do not invent.\n"
+            "- Output only the summary.\n\n"
+            f"Source:\n{source}"
+        )
+    return (
+        "Bạn là hệ thống tạo tóm tắt tham chiếu.\n"
+        "Nhiệm vụ: Tạo 1 bản tóm tắt trung thành với source.\n"
+        "Ràng buộc:\n"
+        "- Ngôn ngữ: tiếng Việt\n"
+        f"- Độ dài mục tiêu: {target_length}\n"
+        "- Không suy diễn, không thêm fact mới.\n"
+        "- Nếu source thiếu thông tin, không được bịa thêm.\n"
+        "- Chỉ trả về phần tóm tắt.\n\n"
+        f"Source:\n{source}"
+    )
+
+
+def generate_reference_summary(
+    source: str,
+    target_length: str = "medium",
+    language: str = "vi",
+    model_alias: str = "gemma3-27b-api-v1",
+) -> dict[str, str]:
+    alias, hf_model_id, qwen_adapter_id = resolve_abstractive_model(model_alias)
+    prompt = _build_reference_generation_prompt(source.strip(), target_length, language)
+    max_new = LENGTH_MAX_NEW_TOKENS.get(target_length, 256)
+    if "gemma" in hf_model_id.lower():
+        summary = _run_google_gemma_generation(
+            prompt,
+            hf_model_id,
+            max_output_tokens=max_new,
+        ).strip()
+    else:
+        tokenizer, model, device = _load_qwen(hf_model_id, qwen_adapter_id)
+        summary = _run_qwen_generation(
+            tokenizer,
+            model,
+            device,
+            prompt,
+            max_new_tokens=max_new,
+        ).strip()
+    return {
+        "referenceSummary": summary,
+        "referenceModel": alias,
+        "language": language or "vi",
+        "generatedAt": _now_iso_utc(),
+    }
 

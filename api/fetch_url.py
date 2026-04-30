@@ -42,13 +42,20 @@ class FetchUrlError(Exception):
 
 def _strip_article_noise(html: str) -> str:
     """
-    Gỡ các khối thường trùng lặp hoặc không cần cho tóm tắt (ví dụ Cafef/VnExpress):
-    tiêu đề bài, tin liên quan, figure (ảnh + chú thích), khối tác giả/credit.
+    Gỡ các khối thường trùng lặp hoặc không cần cho tóm tắt (ví dụ Cafef/VnExpress/Dân trí):
+    tiêu đề bài, sapo trùng (link data-prop=sapo), breadcrumb (data-content-name article-breadcrumb),
+    khối meta đầu bài (avatar + time), tin liên quan, figure, khối tác giả/credit.
     """
     soup = BeautifulSoup(html, "html.parser")
     for el in soup.select(
         "h1.title, "
         "h1[data-role='title'], "
+        "h1[data-slot='title'], "
+        "[data-slot='title'], "
+        "a[data-prop='sapo'], "
+        "a[data-content-name='article-breadcrumb'], "
+        "a[data-content-piece^='article-breadcrumb'], "
+        "div.dt-flex.dt-items-center.dt-gap-1.dt-h-6, "
         "ul.tinlienquan, "
         "ul[data-marked-zoneid='cafef_detail_relatesnews'], "
         "figure, "
