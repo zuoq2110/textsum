@@ -34,13 +34,17 @@ def save_summary_history(
     request_payload: dict[str, Any],
     summary: str,
     model_meta: dict[str, Any],
+    sentiment: dict[str, Any] | None = None,
 ) -> str:
     col = _history_col()
+    result: dict[str, Any] = {"summary": summary, "meta": model_meta}
+    if sentiment is not None:
+        result["sentiment"] = sentiment
     doc = {
         "userId": user.get("id") if user else None,
         "email": user.get("email") if user else None,
         "request": request_payload,
-        "result": {"summary": summary, "meta": model_meta},
+        "result": result,
         "createdAt": _utc_now(),
     }
     out = col.insert_one(doc)

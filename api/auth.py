@@ -63,6 +63,8 @@ def get_database():
 def init_auth_indexes() -> None:
     col = _users_col()
     col.create_index([("email", ASCENDING)], unique=True, name="uq_users_email")
+    col.create_index([("role", ASCENDING)], name="idx_users_role")
+    col.create_index([("lastLoginAt", ASCENDING)], name="idx_users_last_login")
 
 
 def _utc_now() -> datetime:
@@ -77,11 +79,14 @@ def _normalize_email(email: str) -> str:
 
 
 def _to_auth_user(doc: dict[str, Any]) -> dict[str, Any]:
+    last_login = doc.get("lastLoginAt")
     return {
         "id": str(doc["_id"]),
         "email": str(doc["email"]),
         "fullName": str(doc.get("fullName") or ""),
         "isActive": bool(doc.get("isActive", True)),
+        "role": str(doc.get("role", "user")),
+        "lastLoginAt": last_login.isoformat() if last_login else None,
     }
 
 
@@ -103,16 +108,16 @@ def _sign_token(payload: dict[str, Any], expires_delta: timedelta) -> str:
     return jwt.encode(to_encode, JWT_SECRET_KEY, algorithm=JWT_ALGORITHM)
 
 
-def create_access_token(user_id: str, email: str) -> str:
+def create_access_token(user_id: str, email: str, role: str = "user") -> str:
     return _sign_token(
-        {"sub": user_id, "email": email, "type": "access"},
+        {"sub": user_id, "email": email, "role": role, "type": "access"},
         timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES),
     )
 
 
-def create_refresh_token(user_id: str, email: str) -> str:
+def create_refresh_token(user_id: str, email: str, role: str = "user") -> str:
     return _sign_token(
-        {"sub": user_id, "email": email, "type": "refresh"},
+        {"sub": user_id, "email": email, "role": role, "type": "refresh"},
         timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS),
     )
 
@@ -141,6 +146,7 @@ def register_user(email: str, password: str, full_name: str) -> dict[str, Any]:
         "passwordHash": hash_password(password),
         "fullName": full_name,
         "isActive": True,
+        "role": "user",
         "createdAt": now,
         "updatedAt": now,
     }
@@ -162,12 +168,19 @@ def login_user(email: str, password: str) -> dict[str, Any]:
         raise AuthError("INVALID_CREDENTIALS", "Email hoặc mật khẩu không đúng.", 401)
     if not bool(doc.get("isActive", True)):
         raise AuthError("USER_DISABLED", "Tài khoản đã bị vô hiệu hóa.", 403)
+    
+    # Cập nhật lastLoginAt
+    now = _utc_now()
+    col.update_one({"_id": doc["_id"]}, {"$set": {"lastLoginAt": now}})
+    doc["lastLoginAt"] = now
+    
     return _to_auth_user(doc)
 
 
 def build_token_pair(user: dict[str, Any]) -> dict[str, Any]:
-    access_token = create_access_token(user["id"], user["email"])
-    refresh_token = create_refresh_token(user["id"], user["email"])
+    role = user.get("role", "user")
+    access_token = create_access_token(user["id"], user["email"], role)
+    refresh_token = create_refresh_token(user["id"], user["email"], role)
     return {
         "accessToken": access_token,
         "refreshToken": refresh_token,

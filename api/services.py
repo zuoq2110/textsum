@@ -14,10 +14,9 @@ from functools import lru_cache
 from importlib import metadata
 from io import BytesIO
 
-import httpx
 import torch
 import torch.nn.functional as F
-from transformers import AutoModel, AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModel, AutoModelForCausalLM, AutoModelForSequenceClassification, AutoTokenizer
 from peft import PeftConfig, PeftModel
 
 from api.phobert_finance_extractive import run_finance_extractive_summarize
@@ -36,15 +35,60 @@ QWEN_MODEL_ID = os.environ.get("QWEN_MODEL", "Qwen/Qwen2.5-0.5B-Instruct")
 QWEN_FINANCE_ADAPTER_ID = (
     os.environ.get("QWEN_FINANCE_ADAPTER") or "duong2110/qwen2.5-3b-instruct-finance-adapter"
 ).strip()
-GEMMA3_MODEL_ID = os.environ.get("GEMMA3_MODEL", "gemma-3-27b-it")
+LLAMA_FINANCE_ADAPTER_ID = (
+    os.environ.get("LLAMA_FINANCE_ADAPTER")
+    or "duong2110/llama3.2-3b-instruct-finance-adapter"
+).strip()
+QWEN7B_FINANCE_ADAPTER_ID = (
+    os.environ.get("QWEN7B_FINANCE_ADAPTER")
+    or "duong2110/qwen2.5-7b-instruct-finance-adapter"
+).strip()
+GEMINI_MODEL_ID = (
+    os.environ.get("GEMINI_MODEL")
+    or os.environ.get("GEMMA3_MODEL")
+    or "gemini-2.5-flash-lite"
+).strip()
+# Phân loại cảm xúc trên bản tóm tắt (SequenceClassification PhoBERT). Để trống = tắt tính năng.
+_ph_sent_raw = os.environ.get("PHOBERT_FINANCE_SENTIMENT_MODEL")
+PHOBERT_FINANCE_SENTIMENT_REPO = (
+    "duong2110/phobert-finance-sentiment" if _ph_sent_raw is None else _ph_sent_raw.strip()
+)
+SENTIMENT_MAX_LENGTH = int(os.environ.get("SENTIMENT_MAX_LENGTH", "256"))
+# Đồng bộ với train (scripts/train_phobert_sentiment.py) và hàm predict local.
+FINANCE_SENTIMENT_ID2LABEL: dict[int, str] = {0: "negative", 1: "neutral", 2: "positive"}
 
 META_PHOBERT = os.environ.get("META_MODEL_EXTRACTIVE", "phobert-extractive-v1")
 META_PHOBERT_FINANCE = os.environ.get(
     "META_MODEL_EXTRACTIVE_FINANCE", "phobert-finance-extractive-v1"
 )
-META_QWEN = os.environ.get("META_MODEL_ABSTRACTIVE", "qwen-abstractive-v1")
-META_QWEN_FINANCE = os.environ.get("META_MODEL_ABSTRACTIVE_FINANCE", "qwen-abstractive-finance-v1")
-META_GEMMA3 = os.environ.get("META_MODEL_ABSTRACTIVE_GEMMA3", "gemma3-abstractive-v1")
+META_QWEN = os.environ.get("META_MODEL_ABSTRACTIVE", "qwen2.5-0.5b-abstractive-v1")
+META_QWEN_FINANCE = os.environ.get(
+    "META_MODEL_ABSTRACTIVE_FINANCE", "qwen2.5-3b-abstractive-finance-v1"
+)
+META_LLAMA_FINANCE = os.environ.get(
+    "META_MODEL_ABSTRACTIVE_LLAMA_FINANCE", "llama3.2-3b-abstractive-finance-v1"
+)
+META_QWEN7B_FINANCE = os.environ.get(
+    "META_MODEL_ABSTRACTIVE_QWEN7B_FINANCE", "qwen2.5-7b-abstractive-finance-v1"
+)
+
+# Mô tả alias abstractive cho OpenAPI / FE (tham số ~ ước lượng sau fine-tune LoRA).
+ABSTRACTIVE_MODEL_PARAM_HINTS: dict[str, str] = {
+    "qwen2.5-0.5b-abstractive-v1": "~0.5B (Qwen2.5-0.5B-Instruct, local HF)",
+    "qwen2.5-3b-abstractive-finance-v1": "~3B (Qwen2.5-3B-Instruct + LoRA finance)",
+    "llama3.2-3b-abstractive-finance-v1": "~3B (Llama-3.2-3B-Instruct + LoRA finance)",
+    "qwen2.5-7b-abstractive-finance-v1": "~7B (Qwen2.5-7B-Instruct + LoRA finance)",
+    "gemini-2.5-flash-lite-v1": "API cloud (Google Gemini 2.5 Flash Lite, không load local)",
+    # Alias cũ (deprecated) — vẫn resolve, không liệt kê riêng trong hint.
+    "qwen-abstractive-v1": "~0.5B (alias cũ → qwen2.5-0.5b-abstractive-v1)",
+    "qwen-abstractive-finance-v1": "~3B (alias cũ → qwen2.5-3b-abstractive-finance-v1)",
+    "llama3.2-abstractive-finance-v1": "~3B (alias cũ → llama3.2-3b-abstractive-finance-v1)",
+    "qwen7b-abstractive-finance-v1": "~7B (alias cũ → qwen2.5-7b-abstractive-finance-v1)",
+}
+META_GEMINI = os.environ.get(
+    "META_MODEL_ABSTRACTIVE_GEMINI",
+    os.environ.get("META_MODEL_ABSTRACTIVE_GEMMA3", "gemini-2.5-flash-lite-v1"),
+)
 META_HYBRID = os.environ.get("META_MODEL_HYBRID", "hybrid-phobert-qwen-finance-v1")
 GOOGLE_API_KEY = (os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY") or "").strip()
 
@@ -119,22 +163,58 @@ def _abstractive_alias_map() -> dict[str, tuple[str, str]]:
     """
     Mỗi alias → (hf_model_id, qwen_adapter_id).
     Qwen: adapter rỗng = chỉ load hf_model_id; có adapter = base từ PeftConfig + LoRA.
-    Gemma: dùng hf_model_id, adapter luôn rỗng.
+    Gemini (Google API): dùng hf_model_id (= tên model Gemini), adapter luôn rỗng.
     """
     qwen_hf = QWEN_MODEL_ID
-    gemma_hf = GEMMA3_MODEL_ID
+    gemini_hf = GEMINI_MODEL_ID
     m: dict[str, tuple[str, str]] = {
-        "qwen-abstractive-v1": (qwen_hf, ""),
-        "gemma3-abstractive-v1": (gemma_hf, ""),
-        "gemma3-27b-api-v1": (gemma_hf, ""),
+        "qwen2.5-0.5b-abstractive-v1": (qwen_hf, ""),
+        "qwen-abstractive-v1": (qwen_hf, ""),  # deprecated → dùng qwen2.5-0.5b-abstractive-v1
+        "gemini-2.5-flash-lite-v1": (gemini_hf, ""),
+        # Cho phép gọi trực tiếp bằng tên model Google (tiện cho FE / debug).
+        "gemini-2.5-flash-lite": (gemini_hf, ""),
+        # Aliases cũ (deprecated) — vẫn map sang Gemini 2.5 Flash Lite để tương thích ngược.
+        "gemma3-abstractive-v1": (gemini_hf, ""),
+        "gemma3-27b-api-v1": (gemini_hf, ""),
     }
     m[META_QWEN] = (qwen_hf, "")
-    m[META_GEMMA3] = (gemma_hf, "")
+    m[META_GEMINI] = (gemini_hf, "")
+    # Alias trùng với GEMINI_MODEL_ID (cho phép set GEMINI_MODEL=... và gọi bằng tên đó).
+    if gemini_hf and gemini_hf not in m:
+        m[gemini_hf] = (gemini_hf, "")
     fin_ad = QWEN_FINANCE_ADAPTER_ID
     if fin_ad:
-        m["qwen-abstractive-finance-v1"] = ("", fin_ad)
-        m[META_QWEN_FINANCE] = ("", fin_ad)
+        fin_entry = ("", fin_ad)
+        m["qwen2.5-3b-abstractive-finance-v1"] = fin_entry
+        m["qwen-abstractive-finance-v1"] = fin_entry  # deprecated
+        m[META_QWEN_FINANCE] = fin_entry
+    llama_ad = LLAMA_FINANCE_ADAPTER_ID
+    if llama_ad:
+        llama_entry = ("", llama_ad)
+        m["llama3.2-3b-abstractive-finance-v1"] = llama_entry
+        m["llama3.2-abstractive-finance-v1"] = llama_entry  # deprecated
+        m[META_LLAMA_FINANCE] = llama_entry
+    qwen7b_ad = QWEN7B_FINANCE_ADAPTER_ID
+    if qwen7b_ad:
+        qwen7b_entry = ("", qwen7b_ad)
+        m["qwen2.5-7b-abstractive-finance-v1"] = qwen7b_entry
+        m["qwen7b-abstractive-finance-v1"] = qwen7b_entry  # deprecated
+        m[META_QWEN7B_FINANCE] = qwen7b_entry
     return m
+
+
+def abstractive_model_options_doc() -> str:
+    """Chuỗi mô tả alias abstractive kèm quy mô tham số, dùng trong OpenAPI."""
+    lines: list[str] = []
+    for alias in sorted(_abstractive_alias_map().keys()):
+        hint = ABSTRACTIVE_MODEL_PARAM_HINTS.get(alias)
+        if hint:
+            lines.append(f"{alias} ({hint})")
+        elif alias.startswith("gemma") or alias == "gemini-2.5-flash-lite":
+            continue
+        else:
+            lines.append(alias)
+    return "; ".join(lines)
 
 
 def resolve_extractive_model(model: str | None) -> tuple[str, str, str]:
@@ -165,7 +245,7 @@ def _hybrid_alias_map() -> dict[str, tuple[str, str]]:
     m: dict[str, tuple[str, str]] = {
         "hybrid-phobert-qwen-finance-v1": (
             "phobert-finance-extractive-v1",
-            "qwen-abstractive-finance-v1",
+            "qwen2.5-3b-abstractive-finance-v1",
         ),
     }
     m[META_HYBRID] = m["hybrid-phobert-qwen-finance-v1"]
@@ -194,6 +274,59 @@ def _load_phobert(hf_model_id: str):
     model.eval()
     model.to(device)
     return tokenizer, model, device
+
+
+@lru_cache(maxsize=4)
+def _load_finance_sentiment(hf_model_id: str):
+    """PhoBERT / HF sequence classification cho sentiment tài chính (3 lớp)."""
+    device = _device()
+    tokenizer = AutoTokenizer.from_pretrained(hf_model_id, use_fast=False)
+    model = AutoModelForSequenceClassification.from_pretrained(hf_model_id)
+    model.eval()
+    model.to(device)
+    return tokenizer, model, device
+
+
+def classify_summary_sentiment(summary_text: str) -> dict[str, float | str | dict[str, float]]:
+    """
+    Trả về dict có khóa: label, confidence, scores, model.
+    Ném ValueError nếu chưa cấu hình repo hoặc summary rỗng.
+    """
+    repo = PHOBERT_FINANCE_SENTIMENT_REPO
+    if not repo:
+        raise ValueError("PHOBERT_FINANCE_SENTIMENT_MODEL đang trống — tắt phân tích sentiment.")
+    text = (summary_text or "").strip()
+    if not text:
+        raise ValueError("Bản tóm tắt rỗng, không thể phân loại cảm xúc.")
+
+    tokenizer, model, device = _load_finance_sentiment(repo)
+    inputs = tokenizer(
+        text,
+        return_tensors="pt",
+        truncation=True,
+        max_length=SENTIMENT_MAX_LENGTH,
+        padding=True,
+    ).to(device)
+    with torch.no_grad():
+        outputs = model(**inputs)
+
+    logits = outputs.logits
+    pred_id = int(torch.argmax(logits, dim=1).item())
+
+    probs_t = F.softmax(logits, dim=-1).squeeze(0)
+    probs = probs_t.cpu().tolist()
+
+    label = FINANCE_SENTIMENT_ID2LABEL.get(pred_id, f"class_{pred_id}")
+    scores: dict[str, float] = {
+        FINANCE_SENTIMENT_ID2LABEL.get(i, str(i)): float(p) for i, p in enumerate(probs)
+    }
+
+    return {
+        "label": label,
+        "confidence": float(probs[pred_id]) if pred_id < len(probs) else 0.0,
+        "scores": scores,
+        "model": repo,
+    }
 
 
 @lru_cache(maxsize=8)
@@ -314,8 +447,8 @@ def abstractive_summarize(
 ) -> str:
     user_content = _build_abstractive_prompt(text, length, language)
     max_new = LENGTH_MAX_NEW_TOKENS.get(length, 256)
-    if "gemma" in hf_model_id.lower():
-        raw = _run_google_gemma_generation(
+    if _is_google_api_model(hf_model_id):
+        raw = _run_google_genai_generation(
             user_content,
             hf_model_id,
             max_output_tokens=max_new,
@@ -468,6 +601,201 @@ def _cosine(a: list[float], b: list[float]) -> float:
     if not a or not b:
         return 0.0
     return float(sum(x * y for x, y in zip(a, b)))
+
+
+_TOPIC_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "bat_dong_san": ("bất động sản", "nhà đất", "dự án", "chung cư", "đất nền"),
+    "chung_khoan": ("chứng khoán", "cổ phiếu", "vn-index", "hose", "hastc", "upcom"),
+    "ngan_hang": ("ngân hàng", "lãi suất", "tín dụng", "nợ xấu", "thanh khoản"),
+    "vang_ngoai_te": ("giá vàng", "vàng sjc", "usd", "tỷ giá", "ngoại tệ", "usd/vnd"),
+    "tai_chinh_khac": ("trái phiếu", "lạm phát", "cpi", "tài chính", "doanh thu", "lợi nhuận"),
+}
+
+_FINANCE_STRONG_KEYWORDS: tuple[str, ...] = (
+    "chứng khoán",
+    "cổ phiếu",
+    "vn-index",
+    "ngân hàng",
+    "lãi suất",
+    "tín dụng",
+    "nợ xấu",
+    "tỷ giá",
+    "usd/vnd",
+    "trái phiếu",
+    "bất động sản",
+    "đất nền",
+)
+
+_NON_FINANCE_HINTS: tuple[str, ...] = (
+    "du lịch",
+    "thể thao",
+    "bóng đá",
+    "u17",
+    "giải đấu",
+    "điểm đến",
+    "lễ hội",
+    "khách du lịch",
+    "ẩm thực",
+    "giải trí",
+)
+
+
+def classify_topic(text: str, url: str | None = None) -> dict[str, object]:
+    lowered = (text or "").lower()
+    url_low = (url or "").lower()
+    topic_scores: dict[str, int] = {k: 0 for k in _TOPIC_KEYWORDS}
+    for topic, kws in _TOPIC_KEYWORDS.items():
+        for kw in kws:
+            if kw in lowered:
+                topic_scores[topic] += 1
+    best_topic = max(topic_scores, key=topic_scores.get) if topic_scores else "xa_hoi_khac"
+    best_score = topic_scores.get(best_topic, 0)
+    total_hits = sum(topic_scores.values())
+    if best_score <= 0:
+        return {"topic": "xa_hoi_khac", "isFinance": False, "financeScore": 0.0}
+
+    strong_finance_hits = sum(1 for kw in _FINANCE_STRONG_KEYWORDS if kw in lowered)
+    non_finance_hits = sum(1 for kw in _NON_FINANCE_HINTS if kw in lowered)
+    non_finance_url_hits = sum(
+        1
+        for seg in ("/du-lich/", "/the-thao/", "/giao-duc/", "/van-hoa/", "/giai-tri/", "/doi-song/")
+        if seg in url_low
+    )
+
+    # Nếu URL đã chỉ rõ chuyên mục phi tài chính thì ưu tiên loại trừ,
+    # trừ trường hợp nội dung có quá nhiều tín hiệu tài chính mạnh.
+    if non_finance_url_hits >= 1 and strong_finance_hits < 2:
+        return {"topic": "xa_hoi_khac", "isFinance": False, "financeScore": 0.0}
+
+    # Chỉ coi là tài chính khi có đủ tín hiệu "đặc thù tài chính";
+    # tránh false positive với bài du lịch/xã hội có từ "doanh thu", "thị trường", ...
+    is_finance = (
+        best_topic != "xa_hoi_khac"
+        and (strong_finance_hits >= 1 or best_score >= 2)
+        and not ((non_finance_hits + non_finance_url_hits) >= 2 and strong_finance_hits == 0)
+    )
+    if not is_finance:
+        return {"topic": "xa_hoi_khac", "isFinance": False, "financeScore": 0.0}
+
+    finance_score = float(best_score / max(1, total_hits + non_finance_hits))
+    return {"topic": best_topic, "isFinance": is_finance, "financeScore": min(1.0, finance_score)}
+
+
+def _cluster_by_similarity(
+    vectors: list[list[float]],
+    threshold: float,
+    topics: list[str] | None = None,
+    is_finance_flags: list[bool] | None = None,
+) -> list[list[int]]:
+    n = len(vectors)
+    if n == 0:
+        return []
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            # Chặn gộp cụm giữa bài tài chính và ngoài tài chính.
+            if is_finance_flags is not None and is_finance_flags[i] != is_finance_flags[j]:
+                continue
+
+            pair_threshold = threshold
+            # Cùng hệ tài chính nhưng khác topic thì siết ngưỡng chặt hơn để tránh "râu ông nọ cắm cằm bà kia".
+            if topics is not None and topics[i] != topics[j]:
+                pair_threshold = min(0.95, threshold + 0.15)
+
+            if _cosine(vectors[i], vectors[j]) >= pair_threshold:
+                union(i, j)
+
+    groups: dict[int, list[int]] = {}
+    for i in range(n):
+        root = find(i)
+        groups.setdefault(root, []).append(i)
+    return sorted(groups.values(), key=lambda g: (-len(g), g[0]))
+
+
+def analyze_link_documents(
+    docs: list[dict[str, str]],
+    similarity_threshold: float = 0.6,
+) -> dict[str, object]:
+    items: list[dict[str, object]] = []
+    vectors: list[list[float]] = []
+    for d in docs:
+        text = (d.get("text") or "").strip()
+        topic_out = classify_topic(text, url=str(d.get("url") or ""))
+        items.append(
+            {
+                "url": str(d.get("url") or ""),
+                "textLength": len(text),
+                "topic": str(topic_out["topic"]),
+                "isFinance": bool(topic_out["isFinance"]),
+                "financeScore": float(topic_out["financeScore"]),
+            }
+        )
+        vectors.append(_hash_embedding(text))
+
+    n = len(vectors)
+    pair_scores: list[float] = []
+    for i in range(n):
+        for j in range(i + 1, n):
+            pair_scores.append(max(0.0, min(1.0, _cosine(vectors[i], vectors[j]))))
+    overall = (sum(pair_scores) / len(pair_scores) * 100.0) if pair_scores else 100.0
+
+    topics = [str(it["topic"]) for it in items]
+    is_finance_flags = [bool(it["isFinance"]) for it in items]
+    raw_clusters = _cluster_by_similarity(
+        vectors,
+        similarity_threshold,
+        topics=topics,
+        is_finance_flags=is_finance_flags,
+    )
+    clusters: list[dict[str, object]] = []
+    warnings: list[str] = []
+    for cid, idxs in enumerate(raw_clusters):
+        local_scores: list[float] = []
+        for i in range(len(idxs)):
+            for j in range(i + 1, len(idxs)):
+                local_scores.append(max(0.0, min(1.0, _cosine(vectors[idxs[i]], vectors[idxs[j]]))))
+        avg_sim = sum(local_scores) / len(local_scores) if local_scores else 1.0
+
+        topic_counter: dict[str, int] = {}
+        for idx in idxs:
+            tp = str(items[idx]["topic"])
+            topic_counter[tp] = topic_counter.get(tp, 0) + 1
+        cluster_topic = max(topic_counter, key=topic_counter.get) if topic_counter else "xa_hoi_khac"
+        is_finance = cluster_topic != "xa_hoi_khac"
+        if not is_finance:
+            warnings.append(f"Cụm {cid} có nội dung ngoài tài chính.")
+        clusters.append(
+            {
+                "clusterId": cid,
+                "urlIndexes": idxs,
+                "avgSimilarity": float(avg_sim),
+                "topic": cluster_topic,
+                "isFinance": is_finance,
+                "correlationScore": float(avg_sim * 100.0),
+            }
+        )
+
+    if len(clusters) > 1:
+        warnings.append("Nội dung không đồng nhất, hệ thống đã tách thành nhiều cụm.")
+
+    return {
+        "items": items,
+        "clusters": clusters,
+        "overallCorrelationScore": float(max(0.0, min(100.0, overall))),
+        "warnings": warnings,
+    }
 
 
 def split_into_chunks(text: str, chunk_size: int, overlap: int) -> list[dict[str, int | str]]:
@@ -661,29 +989,97 @@ def _run_qwen_generation(tokenizer, model, device, user_prompt: str, max_new_tok
     return tokenizer.decode(gen, skip_special_tokens=True).strip()
 
 
-def _run_google_gemma_generation(user_prompt: str, model_name: str, max_output_tokens: int = 256) -> str:
+def _is_google_api_model(hf_model_id: str) -> bool:
+    """Các model phục vụ qua Google Generative Language API (Gemini, Gemma)."""
+    name = (hf_model_id or "").lower()
+    return name.startswith("gemini") or name.startswith("models/gemini") or "gemma" in name
+
+
+GENAI_DEFAULT_TEMPERATURE = float(os.environ.get("GENAI_TEMPERATURE", "0.3"))
+GENAI_DEFAULT_MAX_OUTPUT_TOKENS = int(os.environ.get("GENAI_MAX_OUTPUT_TOKENS", "2048"))
+
+
+@lru_cache(maxsize=1)
+def _genai_module():
+    """Lazy-import + configure SDK `google-generativeai`."""
+    try:
+        import google.generativeai as genai
+    except ImportError as exc:
+        raise RuntimeError(
+            "Chưa cài SDK google-generativeai. Chạy: pip install google-generativeai>=0.8.0"
+        ) from exc
     if not GOOGLE_API_KEY:
-        raise RuntimeError("Thiếu GOOGLE_API_KEY hoặc GEMINI_API_KEY để gọi Gemma 3 API.")
-    model_path = model_name if model_name.startswith("models/") else f"models/{model_name}"
-    url = f"https://generativelanguage.googleapis.com/v1beta/{model_path}:generateContent"
-    payload = {
-        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-        "generationConfig": {
-            "temperature": 0.2,
-            "maxOutputTokens": max_output_tokens,
-        },
-    }
-    timeout = httpx.Timeout(INFERENCE_TIMEOUT_SEC, connect=10.0)
-    with httpx.Client(timeout=timeout) as client:
-        resp = client.post(url, params={"key": GOOGLE_API_KEY}, json=payload)
-    if resp.status_code >= 400:
-        raise RuntimeError(f"Gemma API lỗi HTTP {resp.status_code}: {resp.text[:500]}")
-    data = resp.json()
-    candidates = data.get("candidates") or []
+        raise RuntimeError(
+            "Thiếu GOOGLE_API_KEY hoặc GEMINI_API_KEY để gọi Google Generative Language API."
+        )
+    genai.configure(api_key=GOOGLE_API_KEY)
+    return genai
+
+
+@lru_cache(maxsize=8)
+def _get_genai_model(model_name: str):
+    """Tạo `GenerativeModel` với `generation_config` mặc định ngay trong constructor.
+
+    Mặc định temperature=0.3, max_output_tokens=2048 (override được qua env
+    `GENAI_TEMPERATURE`, `GENAI_MAX_OUTPUT_TOKENS`, hoặc per-call qua
+    `generate_content(generation_config=...)`).
+    """
+    genai = _genai_module()
+    default_config = genai.GenerationConfig(
+        temperature=GENAI_DEFAULT_TEMPERATURE,
+        max_output_tokens=GENAI_DEFAULT_MAX_OUTPUT_TOKENS,
+    )
+    return genai.GenerativeModel(
+        model_name,
+        generation_config=default_config,
+    )
+
+
+def _run_google_genai_generation(
+    user_prompt: str,
+    model_name: str,
+    max_output_tokens: int | None = None,
+) -> str:
+    genai = _genai_module()
+    model = _get_genai_model(model_name)
+
+    # Cho phép override max_output_tokens theo length của bản tóm tắt.
+    per_call_config = None
+    if max_output_tokens is not None and max_output_tokens > 0:
+        per_call_config = genai.GenerationConfig(
+            temperature=GENAI_DEFAULT_TEMPERATURE,
+            max_output_tokens=max_output_tokens,
+        )
+
+    request_options = {"timeout": INFERENCE_TIMEOUT_SEC}
+    try:
+        response = model.generate_content(
+            user_prompt,
+            generation_config=per_call_config,
+            request_options=request_options,
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            f"Google GenAI SDK lỗi khi gọi {model_name}: {type(exc).__name__}: {exc}"
+        ) from exc
+
+    candidates = list(getattr(response, "candidates", None) or [])
     if not candidates:
-        return ""
-    parts = ((candidates[0].get("content") or {}).get("parts") or [])
-    text = "".join(str(p.get("text", "")) for p in parts).strip()
+        feedback = getattr(response, "prompt_feedback", None)
+        block_reason = getattr(feedback, "block_reason", None) if feedback else None
+        raise RuntimeError(
+            f"Google GenAI không trả candidate cho model {model_name} (block_reason={block_reason})."
+        )
+
+    cand = candidates[0]
+    finish_reason = getattr(cand, "finish_reason", None)
+    parts = list(getattr(getattr(cand, "content", None), "parts", None) or [])
+    text = "".join((getattr(p, "text", None) or "") for p in parts).strip()
+    if not text:
+        raise RuntimeError(
+            f"Google GenAI trả về text rỗng (model={model_name}, finish_reason={finish_reason}). "
+            "Thử tăng max_output_tokens hoặc kiểm tra safety filter."
+        )
     return text
 
 
@@ -711,9 +1107,14 @@ def generate_answer(prompt: str, llm_model: str) -> str:
         return "Hiện chưa tìm thấy ngữ cảnh liên quan trong kho dữ liệu để trả lời chắc chắn."
 
     _alias, hf_model_id, qwen_adapter_id = resolve_abstractive_model(llm_model)
-    use_gemma_api = llm_model.strip().lower().startswith("gemma3") or "gemma" in hf_model_id.lower()
-    if use_gemma_api:
-        raw = _run_google_gemma_generation(prompt, hf_model_id, max_output_tokens=256)
+    alias_l = llm_model.strip().lower()
+    use_genai_api = (
+        alias_l.startswith("gemini")
+        or alias_l.startswith("gemma3")
+        or _is_google_api_model(hf_model_id)
+    )
+    if use_genai_api:
+        raw = _run_google_genai_generation(prompt, hf_model_id, max_output_tokens=256)
     else:
         tokenizer, model, device = _load_qwen(hf_model_id, qwen_adapter_id)
         raw = _run_qwen_generation(tokenizer, model, device, prompt, max_new_tokens=256)
@@ -734,8 +1135,8 @@ def generate_answer(prompt: str, llm_model: str) -> str:
             "Chỉ trả về bản tiếng Việt cuối cùng:\n\n"
             f"{raw}"
         )
-        if use_gemma_api:
-            rewritten = _run_google_gemma_generation(rewrite_prompt, hf_model_id, max_output_tokens=256)
+        if use_genai_api:
+            rewritten = _run_google_genai_generation(rewrite_prompt, hf_model_id, max_output_tokens=256)
         else:
             rewritten = _run_qwen_generation(tokenizer, model, device, rewrite_prompt, max_new_tokens=256)
         if rewritten:
@@ -748,7 +1149,7 @@ def ask_rag(payload: dict[str, object]) -> dict[str, object]:
     doc_id = str(payload["docId"]) if payload.get("docId") else None
     collection = str(payload["collection"])
     top_k = int(payload["topK"])
-    llm_model = str(payload.get("model") or payload.get("llmModel", "qwen-abstractive-v1"))
+    llm_model = str(payload.get("model") or payload.get("llmModel", META_QWEN))
     embedding_model = str(payload.get("embeddingModel", "bge-m3"))
 
     q_vec = embed_query(question, embedding_model)
@@ -888,13 +1289,13 @@ def generate_reference_summary(
     source: str,
     target_length: str = "medium",
     language: str = "vi",
-    model_alias: str = "gemma3-27b-api-v1",
+    model_alias: str = "gemini-2.5-flash-lite-v1",
 ) -> dict[str, str]:
     alias, hf_model_id, qwen_adapter_id = resolve_abstractive_model(model_alias)
     prompt = _build_reference_generation_prompt(source.strip(), target_length, language)
     max_new = LENGTH_MAX_NEW_TOKENS.get(target_length, 256)
-    if "gemma" in hf_model_id.lower():
-        summary = _run_google_gemma_generation(
+    if _is_google_api_model(hf_model_id):
+        summary = _run_google_genai_generation(
             prompt,
             hf_model_id,
             max_output_tokens=max_new,

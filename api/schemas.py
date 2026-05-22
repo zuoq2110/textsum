@@ -1,8 +1,19 @@
 from __future__ import annotations
 
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
+
+# Alias abstractive kèm quy mô tham số (~) — đồng bộ với api/services.py ABSTRACTIVE_MODEL_PARAM_HINTS.
+_ABSTRACTIVE_MODELS_DOC = (
+    "Abstractive (~ = ước lượng sau fine-tune): "
+    "qwen2.5-0.5b-abstractive-v1 (~0.5B Qwen2.5 base); "
+    "qwen2.5-3b-abstractive-finance-v1 (~3B Qwen2.5 + LoRA finance); "
+    "llama3.2-3b-abstractive-finance-v1 (~3B Llama-3.2 + LoRA finance); "
+    "qwen2.5-7b-abstractive-finance-v1 (~7B Qwen2.5 + LoRA finance); "
+    "gemini-2.5-flash-lite-v1 (API cloud Gemini, không load local). "
+    "Alias cũ: qwen-abstractive-v1, qwen-abstractive-finance-v1, llama3.2-abstractive-finance-v1, qwen7b-abstractive-finance-v1."
+)
 
 
 class RegisterRequest(BaseModel):
@@ -25,6 +36,8 @@ class AuthUser(BaseModel):
     email: str
     fullName: str
     isActive: bool = True
+    role: Literal["user", "admin"] = "user"
+    lastLoginAt: Optional[str] = None
 
 
 class TokenPair(BaseModel):
@@ -71,8 +84,8 @@ class SummarizeRequest(BaseModel):
         description=(
             "ID model UI. Extractive: phobert-extractive-v1 (cosine), "
             "phobert-finance-extractive-v1 (PhoBERTSummarizer finance HF). "
-            "Abstractive: qwen-abstractive-v1, qwen-abstractive-finance-v1, gemma3-27b-api-v1. "
-            "Hybrid: hybrid-phobert-qwen-finance-v1."
+            f"{_ABSTRACTIVE_MODELS_DOC} "
+            "Hybrid: hybrid-phobert-qwen-finance-v1 (extractive PhoBERT finance → abstractive Qwen2.5-3B finance)."
         ),
     )
     hybridExtractiveModel: Optional[str] = Field(
@@ -88,7 +101,16 @@ class SummarizeRequest(BaseModel):
         description=(
             "Chỉ dùng cho type=hybrid. "
             "Override model abstractive (alias abstractive), ví dụ: "
-            "qwen-abstractive-v1 | qwen-abstractive-finance-v1 | gemma3-27b-api-v1."
+            "qwen2.5-0.5b-abstractive-v1 (~0.5B) | qwen2.5-3b-abstractive-finance-v1 (~3B) | "
+            "llama3.2-3b-abstractive-finance-v1 (~3B) | qwen2.5-7b-abstractive-finance-v1 (~7B) | "
+            "gemini-2.5-flash-lite-v1 (API cloud)."
+        ),
+    )
+    includeSentiment: bool = Field(
+        default=False,
+        description=(
+            "Nếu true: sau khi tóm tắt, gọi PhoBERT finance sentiment (HF) trên văn bản summary. "
+            "Repo mặc định: PHOBERT_FINANCE_SENTIMENT_MODEL."
         ),
     )
 
@@ -99,9 +121,25 @@ class SummarizeMeta(BaseModel):
     length: str
 
 
+class SummarySentiment(BaseModel):
+    """Cảm xúc của bản tóm tắt (3 lớp: negative / neutral / positive)."""
+
+    label: str = Field(..., description="Nhãn dự đoán (theo id2label của model HF).")
+    confidence: float = Field(..., ge=0.0, le=1.0, description="Xác suất softmax của nhãn được chọn.")
+    scores: dict[str, float] = Field(
+        ...,
+        description="Xác suất theo từng nhãn (khóa là tên lớp từ model).",
+    )
+    model: str = Field(..., description="Repo Hugging Face dùng để suy luận.")
+
+
 class SummarizeResponse(BaseModel):
     summary: str
     meta: SummarizeMeta
+    sentiment: Optional[SummarySentiment] = Field(
+        default=None,
+        description="Chỉ có khi includeSentiment=true và suy luận thành công.",
+    )
 
 
 class ErrorDetail(BaseModel):
@@ -119,6 +157,87 @@ class FetchTextRequest(BaseModel):
 
 class FetchTextResponse(BaseModel):
     text: str
+
+
+TopicLabel = Literal[
+    "bat_dong_san",
+    "chung_khoan",
+    "ngan_hang",
+    "vang_ngoai_te",
+    "tai_chinh_khac",
+    "xa_hoi_khac",
+]
+
+
+class LinkAnalyzeRequest(BaseModel):
+    urls: list[str] = Field(..., min_length=1, max_length=50)
+    similarityThreshold: float = Field(default=0.6, ge=0.0, le=1.0)
+
+
+class LinkAnalyzeItem(BaseModel):
+    url: str
+    textLength: int
+    topic: TopicLabel
+    isFinance: bool
+    financeScore: float = Field(..., ge=0.0, le=1.0)
+
+
+class LinkCluster(BaseModel):
+    clusterId: int
+    urlIndexes: list[int]
+    avgSimilarity: float = Field(..., ge=0.0, le=1.0)
+    topic: TopicLabel
+    isFinance: bool
+    correlationScore: float = Field(..., ge=0.0, le=100.0)
+
+
+class LinkAnalyzeResponse(BaseModel):
+    items: list[LinkAnalyzeItem]
+    clusters: list[LinkCluster]
+    overallCorrelationScore: float = Field(..., ge=0.0, le=100.0)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class LinkSummarizeRequest(BaseModel):
+    urls: list[str] = Field(..., min_length=1, max_length=50)
+    similarityThreshold: float = Field(default=0.6, ge=0.0, le=1.0)
+    mode: Literal["auto", "single-cluster", "multi-cluster"] = "auto"
+    targetClusterIds: Optional[list[int]] = None
+    type: Literal["extractive", "abstractive", "hybrid"] = "hybrid"
+    length: Literal["short", "medium", "long"] = "medium"
+    language: Literal["vi", "en"] = "vi"
+    model: Optional[str] = None
+    hybridExtractiveModel: Optional[str] = None
+    hybridAbstractiveModel: Optional[str] = None
+    includeSentiment: bool = False
+
+
+class LinkSummaryItem(BaseModel):
+    clusterId: int
+    urlIndexes: list[int]
+    topic: TopicLabel
+    correlationScore: float = Field(..., ge=0.0, le=100.0)
+    summary: str
+    summaryMarked: Optional[str] = Field(
+        default=None,
+        description="Bản tóm tắt có marker [Lx] cho từng đoạn theo từng link trong cụm.",
+    )
+    markers: list[dict[str, object]] = Field(
+        default_factory=list,
+        description="Map marker -> link để FE hover hiển thị URL.",
+    )
+    segments: list[dict[str, object]] = Field(
+        default_factory=list,
+        description="Danh sách đoạn tóm tắt theo từng link trong cụm.",
+    )
+    meta: SummarizeMeta
+    sentiment: Optional[SummarySentiment] = None
+
+
+class LinkSummarizeResponse(BaseModel):
+    analysis: LinkAnalyzeResponse
+    summaries: list[LinkSummaryItem]
+    warnings: list[str] = Field(default_factory=list)
 
 
 class RagIngestRequest(BaseModel):
@@ -151,9 +270,9 @@ class RagAskRequest(BaseModel):
     collection: str = Field(default="textsum-default", min_length=1)
     topK: int = Field(default=4, ge=1, le=20)
     model: str = Field(
-        default="qwen-abstractive-v1",
+        default="qwen2.5-0.5b-abstractive-v1",
         min_length=1,
-        description="qwen-abstractive-v1 | qwen-abstractive-finance-v1 | gemma3-…",
+        description=_ABSTRACTIVE_MODELS_DOC,
     )
     embeddingModel: str = Field(default="bge-m3", min_length=1)
 
@@ -205,3 +324,127 @@ class EvaluateJudgeResponse(BaseModel):
     referenceSummary: str
     metrics: EvaluateScores
     meta: EvaluateJudgeMeta
+
+
+# Admin schemas
+class AdminDashboardStats(BaseModel):
+    totalUsers: int
+    totalSummaries: int
+    todaySummaries: int
+    activeUsers: int
+    modelUsage: dict[str, int]
+
+
+class AdminUserItem(BaseModel):
+    id: str
+    email: str
+    fullName: str
+    role: Literal["user", "admin"]
+    isActive: bool
+    createdAt: str
+    lastLoginAt: Optional[str]
+    summaryCount: int
+
+
+class AdminUsersResponse(BaseModel):
+    users: list[AdminUserItem]
+    total: int
+    limit: int
+    offset: int
+
+
+class AdminUpdateRoleRequest(BaseModel):
+    role: Literal["user", "admin"]
+
+
+class AdminUpdateRoleResponse(BaseModel):
+    id: str
+    role: str
+
+
+class AdminUpdateStatusRequest(BaseModel):
+    isActive: bool
+
+
+class AdminUpdateStatusResponse(BaseModel):
+    id: str
+    isActive: bool
+
+
+class AdminDeleteUserResponse(BaseModel):
+    success: bool
+    message: str
+
+
+class AdminSummaryItem(BaseModel):
+    id: str
+    userId: str
+    userName: str
+    userEmail: str
+    mode: str
+    source: str
+    summary: str
+    wordCount: int
+    createdAt: str
+
+
+class AdminSummariesResponse(BaseModel):
+    summaries: list[AdminSummaryItem]
+    total: int
+    stats: dict[str, int]
+
+
+class AdminSummaryDetail(BaseModel):
+    id: str
+    userId: str
+    user: dict[str, str]
+    mode: str
+    length: str
+    lang: str
+    source: str
+    summary: str
+    sentiment: Optional[dict[str, Any]]
+    extractiveModelId: Optional[str]
+    abstractiveModelId: Optional[str]
+    wordCount: int
+    createdAt: str
+
+
+class AdminDeleteSummaryResponse(BaseModel):
+    success: bool
+    message: str
+
+
+class AdminBulkDeleteRequest(BaseModel):
+    summaryIds: list[str] = Field(..., min_length=1)
+
+
+class AdminBulkDeleteResponse(BaseModel):
+    success: bool
+    deleted: int
+    message: str
+
+
+class AdminAnalyticsSummaryItem(BaseModel):
+    date: str
+    summaries: int
+    users: int
+
+
+class AdminAnalyticsSummariesResponse(BaseModel):
+    data: list[AdminAnalyticsSummaryItem]
+
+
+class AdminActivityItem(BaseModel):
+    id: str
+    type: Literal["user_registered", "user_login", "summary_created"]
+    userId: str
+    userName: str
+    userEmail: str
+    metadata: dict[str, Any]
+    createdAt: str
+
+
+class AdminActivitiesResponse(BaseModel):
+    activities: list[AdminActivityItem]
+    total: int
