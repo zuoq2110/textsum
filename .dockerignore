@@ -1,0 +1,15 @@
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+.git
+data
+datasets
+downloads
+venv
+.env
+*.pth
+build
+dist
+*.egg-info
+/.mypy_cache
