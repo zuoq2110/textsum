@@ -46,7 +46,12 @@ QWEN7B_FINANCE_ADAPTER_ID = (
 GEMINI_MODEL_ID = (
     os.environ.get("GEMINI_MODEL")
     or os.environ.get("GEMMA3_MODEL")
-    or "gemini-2.5-flash-lite"
+    or "gemini-3.1-flash-lite"
+).strip()
+GEMINI_31_FLASH_LITE_MODEL_ID = (
+    os.environ.get("GEMINI_31_FLASH_LITE_MODEL")
+    or os.environ.get("GEMINI_3_1_FLASH_LITE_MODEL")
+    or "gemini-3.1-flash-lite"
 ).strip()
 # Phân loại cảm xúc trên bản tóm tắt (SequenceClassification PhoBERT). Để trống = tắt tính năng.
 _ph_sent_raw = os.environ.get("PHOBERT_FINANCE_SENTIMENT_MODEL")
@@ -79,6 +84,7 @@ ABSTRACTIVE_MODEL_PARAM_HINTS: dict[str, str] = {
     "llama3.2-3b-abstractive-finance-v1": "~3B (Llama-3.2-3B-Instruct + LoRA finance)",
     "qwen2.5-7b-abstractive-finance-v1": "~7B (Qwen2.5-7B-Instruct + LoRA finance)",
     "gemini-2.5-flash-lite-v1": "API cloud (Google Gemini 2.5 Flash Lite, không load local)",
+    "gemini-3.1-flash-lite-v1": "API cloud (Google Gemini 3.1 Flash Lite, không load local)",
     # Alias cũ (deprecated) — vẫn resolve, không liệt kê riêng trong hint.
     "qwen-abstractive-v1": "~0.5B (alias cũ → qwen2.5-0.5b-abstractive-v1)",
     "qwen-abstractive-finance-v1": "~3B (alias cũ → qwen2.5-3b-abstractive-finance-v1)",
@@ -87,7 +93,7 @@ ABSTRACTIVE_MODEL_PARAM_HINTS: dict[str, str] = {
 }
 META_GEMINI = os.environ.get(
     "META_MODEL_ABSTRACTIVE_GEMINI",
-    os.environ.get("META_MODEL_ABSTRACTIVE_GEMMA3", "gemini-2.5-flash-lite-v1"),
+    os.environ.get("META_MODEL_ABSTRACTIVE_GEMMA3", "gemini-3.1-flash-lite-v1"),
 )
 META_HYBRID = os.environ.get("META_MODEL_HYBRID", "hybrid-phobert-qwen-finance-v1")
 GOOGLE_API_KEY = (os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY") or "").strip()
@@ -171,8 +177,10 @@ def _abstractive_alias_map() -> dict[str, tuple[str, str]]:
         "qwen2.5-0.5b-abstractive-v1": (qwen_hf, ""),
         "qwen-abstractive-v1": (qwen_hf, ""),  # deprecated → dùng qwen2.5-0.5b-abstractive-v1
         "gemini-2.5-flash-lite-v1": (gemini_hf, ""),
+        "gemini-3.1-flash-lite-v1": (GEMINI_31_FLASH_LITE_MODEL_ID, ""),
         # Cho phép gọi trực tiếp bằng tên model Google (tiện cho FE / debug).
         "gemini-2.5-flash-lite": (gemini_hf, ""),
+        "gemini-3.1-flash-lite": (GEMINI_31_FLASH_LITE_MODEL_ID, ""),
         # Aliases cũ (deprecated) — vẫn map sang Gemini 2.5 Flash Lite để tương thích ngược.
         "gemma3-abstractive-v1": (gemini_hf, ""),
         "gemma3-27b-api-v1": (gemini_hf, ""),
@@ -182,6 +190,8 @@ def _abstractive_alias_map() -> dict[str, tuple[str, str]]:
     # Alias trùng với GEMINI_MODEL_ID (cho phép set GEMINI_MODEL=... và gọi bằng tên đó).
     if gemini_hf and gemini_hf not in m:
         m[gemini_hf] = (gemini_hf, "")
+    if GEMINI_31_FLASH_LITE_MODEL_ID and GEMINI_31_FLASH_LITE_MODEL_ID not in m:
+        m[GEMINI_31_FLASH_LITE_MODEL_ID] = (GEMINI_31_FLASH_LITE_MODEL_ID, "")
     fin_ad = QWEN_FINANCE_ADAPTER_ID
     if fin_ad:
         fin_entry = ("", fin_ad)
@@ -210,7 +220,10 @@ def abstractive_model_options_doc() -> str:
         hint = ABSTRACTIVE_MODEL_PARAM_HINTS.get(alias)
         if hint:
             lines.append(f"{alias} ({hint})")
-        elif alias.startswith("gemma") or alias == "gemini-2.5-flash-lite":
+        elif alias.startswith("gemma") or alias in {
+            "gemini-2.5-flash-lite",
+            "gemini-3.1-flash-lite",
+        }:
             continue
         else:
             lines.append(alias)
@@ -1289,7 +1302,7 @@ def generate_reference_summary(
     source: str,
     target_length: str = "medium",
     language: str = "vi",
-    model_alias: str = "gemini-2.5-flash-lite-v1",
+    model_alias: str = "gemini-3.1-flash-lite-v1",
 ) -> dict[str, str]:
     alias, hf_model_id, qwen_adapter_id = resolve_abstractive_model(model_alias)
     prompt = _build_reference_generation_prompt(source.strip(), target_length, language)

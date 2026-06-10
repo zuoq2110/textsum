@@ -9,10 +9,13 @@ Pipeline:
 from __future__ import annotations
 
 import json
+import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Literal
+
+logger = logging.getLogger(__name__)
 
 
 def _now_iso_utc() -> str:
@@ -318,7 +321,7 @@ def run_llm_verification(
     summary: str,
     claims: list[dict[str, str]],
     language: str = "vi",
-    model_alias: str = "gemini-2.5-flash-lite-v1",
+    model_alias: str = "gemini-3.1-flash-lite-v1",
 ) -> list[dict[str, Any]]:
     from api.services import (
         GOOGLE_API_KEY,
@@ -337,8 +340,14 @@ def run_llm_verification(
         raise RuntimeError(f"Model {model_alias} chưa hỗ trợ fact-check LLM (cần Gemini API).")
 
     prompt = _build_llm_prompt(source, summary, claims, language)
+    logger.info(
+        "Fact-check LLM: model=%s claims_flagged=%d",
+        hf_model_id,
+        len(claims),
+    )
     raw = _run_google_genai_generation(prompt, hf_model_id, max_output_tokens=2048)
     parsed = _parse_llm_json(raw)
+    logger.info("Fact-check LLM: nhận %d verdict", len(parsed))
 
     allowed_verdicts = {"supported", "unsupported", "uncertain"}
     cleaned: list[dict[str, Any]] = []
@@ -372,6 +381,9 @@ def _regex_hard_fail_unmatched(unmatched: list[dict[str, str]]) -> list[dict[str
 def _derive_status(
     regex_result: dict[str, Any],
     llm_results: list[dict[str, Any]] | None,
+    *,
+    use_llm: bool = False,
+    llm_failed: bool = False,
 ) -> FactStatus:
     if _regex_hard_fail_unmatched(regex_result["unmatched"]):
         return "fail"
@@ -386,8 +398,11 @@ def _derive_status(
     if any(item.get("verdict") == "uncertain" for item in llm):
         return "warn"
 
-    # Ticker không khớp regex — chỉ cảnh báo nếu chưa có LLM xác minh
     if regex_result["unmatched"] and not llm:
+        return "warn"
+
+    # Bật LLM nhưng gọi thất bại (quota, API key…) — không coi là pass hoàn toàn
+    if use_llm and llm_failed:
         return "warn"
 
     return "pass"
@@ -459,7 +474,7 @@ def fact_check(
     *,
     language: str = "vi",
     use_llm: bool = True,
-    model_alias: str = "gemini-2.5-flash-lite-v1",
+    model_alias: str = "gemini-3.1-flash-lite-v1",
 ) -> dict[str, Any]:
     source = source.strip()
     summary = summary.strip()
@@ -481,9 +496,12 @@ def fact_check(
 
     llm_results: list[dict[str, Any]] | None = None
     warnings: list[str] = []
+    llm_invoked = False
+    llm_failed = False
 
     if use_llm:
         try:
+            llm_invoked = True
             llm_results = run_llm_verification(
                 source,
                 summary,
@@ -492,17 +510,35 @@ def fact_check(
                 model_alias=model_alias,
             )
         except Exception as exc:
+            llm_failed = True
+            logger.warning("Fact-check LLM thất bại: %s", exc)
             warnings.append(f"Không thể chạy LLM fact-check: {exc}")
+            llm_results = []
 
-    status = _derive_status(regex_result, llm_results)
+    status = _derive_status(
+        regex_result,
+        llm_results,
+        use_llm=use_llm,
+        llm_failed=llm_failed,
+    )
     issues = _build_issues(regex_result, llm_results)
+    if llm_failed:
+        issues.append(
+            {
+                "level": "warning",
+                "source": "llm",
+                "message": "Không thể hoàn tất hậu kiểm LLM (chỉ có kết quả regex).",
+                "detail": warnings[-1] if warnings else "",
+            }
+        )
 
     llm_model_alias: str | None = None
+    llm_api_model: str | None = None
     if use_llm:
         try:
             from api.services import resolve_abstractive_model
 
-            llm_model_alias, _, _ = resolve_abstractive_model(model_alias)
+            llm_model_alias, llm_api_model, _ = resolve_abstractive_model(model_alias)
         except Exception:
             llm_model_alias = model_alias
 
@@ -515,7 +551,10 @@ def fact_check(
         "meta": {
             "language": language or "vi",
             "useLlm": use_llm,
+            "llmInvoked": llm_invoked,
+            "llmResultCount": len(llm_results) if llm_results is not None else 0,
             "llmModel": llm_model_alias,
+            "llmApiModel": llm_api_model,
             "checkedAt": _now_iso_utc(),
             "pipeline": "regex+llm" if use_llm else "regex",
         },

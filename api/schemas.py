@@ -11,7 +11,8 @@ _ABSTRACTIVE_MODELS_DOC = (
     "qwen2.5-3b-abstractive-finance-v1 (~3B Qwen2.5 + LoRA finance); "
     "llama3.2-3b-abstractive-finance-v1 (~3B Llama-3.2 + LoRA finance); "
     "qwen2.5-7b-abstractive-finance-v1 (~7B Qwen2.5 + LoRA finance); "
-    "gemini-2.5-flash-lite-v1 (API cloud Gemini, không load local). "
+    "gemini-2.5-flash-lite-v1 (API cloud Gemini, không load local); "
+    "gemini-3.1-flash-lite-v1 (API cloud Gemini 3.1 Flash Lite, không load local). "
     "Alias cũ: qwen-abstractive-v1, qwen-abstractive-finance-v1, llama3.2-abstractive-finance-v1, qwen7b-abstractive-finance-v1."
 )
 
@@ -103,7 +104,8 @@ class SummarizeRequest(BaseModel):
             "Override model abstractive (alias abstractive), ví dụ: "
             "qwen2.5-0.5b-abstractive-v1 (~0.5B) | qwen2.5-3b-abstractive-finance-v1 (~3B) | "
             "llama3.2-3b-abstractive-finance-v1 (~3B) | qwen2.5-7b-abstractive-finance-v1 (~7B) | "
-            "gemini-2.5-flash-lite-v1 (API cloud)."
+            "gemini-2.5-flash-lite-v1 (API cloud) | "
+            "gemini-3.1-flash-lite-v1 (API cloud Gemini 3.1 Flash Lite)."
         ),
     )
     includeSentiment: bool = Field(
@@ -363,7 +365,13 @@ class FactCheckIssue(BaseModel):
 class FactCheckMeta(BaseModel):
     language: str
     useLlm: bool
+    llmInvoked: bool = False
+    llmResultCount: int = 0
     llmModel: Optional[str] = None
+    llmApiModel: Optional[str] = Field(
+        default=None,
+        description="Tên model thực tế gửi lên Google API (vd gemini-3.1-flash-lite).",
+    )
     checkedAt: str
     pipeline: Literal["regex", "regex+llm"]
 
@@ -377,7 +385,7 @@ class FactCheckRequest(BaseModel):
         description="Bật bước 2: LLM xác minh các claim nghi ngờ từ regex.",
     )
     model: str = Field(
-        default="gemini-2.5-flash-lite-v1",
+        default="gemini-3.1-flash-lite-v1",
         description="Model Gemini API cho bước LLM.",
     )
 

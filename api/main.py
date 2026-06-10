@@ -602,7 +602,7 @@ async def evaluate_judge(
                 body.source,
                 body.targetLength,
                 body.language,
-                "gemini-2.5-flash-lite-v1",
+                "gemini-3.1-flash-lite-v1",
             ),
             timeout=services.INFERENCE_TIMEOUT_SEC,
         )
