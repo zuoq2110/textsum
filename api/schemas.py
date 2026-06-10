@@ -326,6 +326,71 @@ class EvaluateJudgeResponse(BaseModel):
     meta: EvaluateJudgeMeta
 
 
+FactCheckStatus = Literal["pass", "warn", "fail"]
+FactCheckVerdict = Literal["supported", "unsupported", "uncertain"]
+
+
+class FactCheckRegexItem(BaseModel):
+    text: str
+    type: str
+    normalized: str
+    reason: Optional[str] = None
+
+
+class FactCheckRegexResult(BaseModel):
+    matched: list[FactCheckRegexItem] = Field(default_factory=list)
+    unmatched: list[FactCheckRegexItem] = Field(default_factory=list)
+    suspicious: list[FactCheckRegexItem] = Field(default_factory=list)
+    sourceFactCount: int = 0
+    summaryFactCount: int = 0
+
+
+class FactCheckLlmItem(BaseModel):
+    claim: str
+    claimType: str = "other"
+    verdict: FactCheckVerdict
+    evidenceQuote: str = ""
+    reason: str = ""
+
+
+class FactCheckIssue(BaseModel):
+    level: Literal["error", "warning"]
+    source: Literal["regex", "llm"]
+    message: str
+    detail: str = ""
+
+
+class FactCheckMeta(BaseModel):
+    language: str
+    useLlm: bool
+    llmModel: Optional[str] = None
+    checkedAt: str
+    pipeline: Literal["regex", "regex+llm"]
+
+
+class FactCheckRequest(BaseModel):
+    source: str = Field(..., min_length=30, max_length=100000, description="Văn bản gốc.")
+    summary: str = Field(..., min_length=3, max_length=100000, description="Bản tóm tắt cần hậu kiểm.")
+    language: str = Field(default="vi", min_length=2, max_length=10)
+    useLlm: bool = Field(
+        default=True,
+        description="Bật bước 2: LLM xác minh các claim nghi ngờ từ regex.",
+    )
+    model: str = Field(
+        default="gemini-2.5-flash-lite-v1",
+        description="Model Gemini API cho bước LLM.",
+    )
+
+
+class FactCheckResponse(BaseModel):
+    status: FactCheckStatus
+    regex: FactCheckRegexResult
+    llmVerifications: Optional[list[FactCheckLlmItem]] = None
+    issues: list[FactCheckIssue] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    meta: FactCheckMeta
+
+
 # Admin schemas
 class AdminDashboardStats(BaseModel):
     totalUsers: int

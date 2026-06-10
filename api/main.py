@@ -26,7 +26,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from api import admin, auth, history, services
+from api import admin, auth, fact_check, history, services
 from api.fetch_url import FetchUrlError, fetch_plain_text_from_url
 from api.schemas import (
     AdminActivitiesResponse,
@@ -48,6 +48,8 @@ from api.schemas import (
     EvaluateJudgeRequest,
     EvaluateJudgeResponse,
     ErrorResponse,
+    FactCheckRequest,
+    FactCheckResponse,
     FetchTextRequest,
     FetchTextResponse,
     LinkAnalyzeRequest,
@@ -655,6 +657,50 @@ async def evaluate_judge(
             "computedAt": ((metric_payload or {}).get("meta") or {}).get("computedAt"),
         },
     )
+
+
+@app.post(
+    f"{API_PREFIX}/fact-check",
+    response_model=FactCheckResponse,
+    responses={
+        400: {"model": ErrorResponse},
+        401: {"model": ErrorResponse},
+        413: {"model": ErrorResponse},
+        503: {"model": ErrorResponse},
+        504: {"model": ErrorResponse},
+    },
+)
+async def fact_check_endpoint(
+    body: FactCheckRequest,
+    _: None = Depends(verify_api_key),
+    __: None = Depends(check_body_size),
+) -> FactCheckResponse:
+    try:
+        result = await asyncio.wait_for(
+            asyncio.to_thread(
+                fact_check.fact_check,
+                body.source,
+                body.summary,
+                language=body.language,
+                use_llm=body.useLlm,
+                model_alias=body.model,
+            ),
+            timeout=services.INFERENCE_TIMEOUT_SEC,
+        )
+    except asyncio.TimeoutError:
+        raise HTTPException(
+            status_code=504,
+            detail=_error_json(
+                "INFERENCE_TIMEOUT",
+                f"Inference vượt quá {services.INFERENCE_TIMEOUT_SEC} giây.",
+            ),
+        ) from None
+    except Exception as e:
+        raise HTTPException(
+            status_code=503,
+            detail=_error_json("FACT_CHECK_FAILED", f"Không thể hậu kiểm: {e!s}"),
+        ) from e
+    return FactCheckResponse(**result)
 
 
 @app.post(
